@@ -1,0 +1,6 @@
+{
+  "name": "MEGAPIXEL App Privada",
+  "description": "Aplicación móvil privada para MEGAPIXEL: administración y consulta de agenda, clientes, eventos y pagos con conexión segura a Google Sheets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
