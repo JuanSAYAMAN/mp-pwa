@@ -4,15 +4,20 @@ import { fileURLToPath } from 'url';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import dotenv from 'dotenv';
+import compression from 'compression';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
+import jwt from 'jsonwebtoken';
 
 dotenv.config({ override: true });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const isProduction = process.env.NODE_ENV === 'production';
 
 const CONFIG_FILE = path.resolve(__dirname, 'agenda-config.json');
 
-function loadPersistedConfig(): { scriptUrl?: string; authToken?: string; driveScriptUrl?: string; driveAuthToken?: string } {
+function loadPersistedConfig(): { scriptUrl?: string; authToken?: string } {
   try {
     if (fs.existsSync(CONFIG_FILE)) {
       const data = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'));
@@ -22,7 +27,7 @@ function loadPersistedConfig(): { scriptUrl?: string; authToken?: string; driveS
   return {};
 }
 
-function savePersistedConfig(cfg: { scriptUrl?: string; authToken?: string; driveScriptUrl?: string; driveAuthToken?: string }) {
+function savePersistedConfig(cfg: { scriptUrl?: string; authToken?: string }) {
   try {
     const existing = loadPersistedConfig();
     fs.writeFileSync(CONFIG_FILE, JSON.stringify({ ...existing, ...cfg }, null, 2), 'utf-8');
@@ -34,6 +39,28 @@ function savePersistedConfig(cfg: { scriptUrl?: string; authToken?: string; driv
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(compression());
+app.use(
+  helmet({
+    frameguard: false,
+    crossOriginEmbedderPolicy: false,
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", "data:", "blob:", "https:"],
+        fontSrc: ["'self'", "data:"],
+        connectSrc: ["'self'", "ws:", "wss:", "https:"],
+        workerSrc: ["'self'", "blob:"],
+        manifestSrc: ["'self'"],
+        frameAncestors: ["'self'", "https:", "http://localhost:*"],
+      },
+    },
+  })
+);
 app.use(express.json());
 
 // -------------------------------------------------------------
@@ -67,6 +94,13 @@ const USER_ACCOUNTS: Record<'juan_david' | 'alicia', UserAccount> = {
 
 const SESSION_SECRET = (process.env.SESSION_SECRET || '').trim();
 
+if (isProduction && !SESSION_SECRET) {
+  console.error('[MEGAPIXEL Auth] FATAL: SESSION_SECRET es obligatorio en producción.');
+  process.exit(1);
+}
+
+const EFFECTIVE_SESSION_SECRET = SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
 // Verify presence of required server environment variables without printing any secret value
 const hasJuanDavidPasscode = Boolean(USER_ACCOUNTS.juan_david.passcode);
 const hasAliciaPasscode = Boolean(USER_ACCOUNTS.alicia.passcode);
@@ -78,15 +112,12 @@ if (!hasJuanDavidPasscode || !hasAliciaPasscode || !hasSessionSecret) {
   console.log('[MEGAPIXEL Auth] Variables de autenticación cargadas correctamente desde process.env (AUTH_PASSCODE_JUAN_DAVID, AUTH_PASSCODE_ALICIA, SESSION_SECRET).');
 }
 
-// In-memory active session store: token -> { userId, createdAt, expiresAt }
-interface SessionData {
+interface SessionJwtPayload {
   userId: 'juan_david' | 'alicia';
-  createdAt: number;
-  expiresAt: number;
 }
 
-const activeSessions = new Map<string, SessionData>();
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
+const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
 
 // Helper to safely compare passcodes resistant to timing attacks
 function timingSafeCheck(input: string, target: string): boolean {
@@ -101,14 +132,8 @@ function timingSafeCheck(input: string, target: string): boolean {
   return crypto.timingSafeEqual(bufInput, bufTarget);
 }
 
-// Helper to extract session token from Authorization header or Cookie
-function extractToken(req: Request): string | null {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    return authHeader.substring(7).trim();
-  }
-
-  // Parse cookie header if present
+// Helper to extract session JWT from HTTP-Only Cookie
+function extractSessionCookie(req: Request): string | null {
   const cookieHeader = req.headers.cookie;
   if (cookieHeader) {
     const cookies = cookieHeader.split(';').map(c => c.trim());
@@ -118,13 +143,38 @@ function extractToken(req: Request): string | null {
       }
     }
   }
-
   return null;
+}
+
+function verifySessionToken(token: string): SessionJwtPayload | null {
+  try {
+    const decoded = jwt.verify(token, EFFECTIVE_SESSION_SECRET, {
+      algorithms: ['HS256'],
+    }) as jwt.JwtPayload;
+    if (decoded && (decoded.userId === 'juan_david' || decoded.userId === 'alicia')) {
+      return { userId: decoded.userId };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function validateAppsScriptUrl(rawUrl: string): URL | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.hostname !== 'script.google.com') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 // Middleware: Require valid server-side authentication
 function requireAuth(req: Request, res: Response, next: NextFunction) {
-  const token = extractToken(req);
+  const token = extractSessionCookie(req);
   if (!token) {
     return res.status(401).json({
       ok: false,
@@ -133,7 +183,7 @@ function requireAuth(req: Request, res: Response, next: NextFunction) {
     });
   }
 
-  const session = activeSessions.get(token);
+  const session = verifySessionToken(token);
   if (!session) {
     return res.status(401).json({
       ok: false,
@@ -142,18 +192,8 @@ function requireAuth(req: Request, res: Response, next: NextFunction) {
     });
   }
 
-  if (Date.now() > session.expiresAt) {
-    activeSessions.delete(token);
-    return res.status(401).json({
-      ok: false,
-      error: 'La sesión ha expirado. Por favor ingresa tu clave nuevamente.',
-      code: 'SESSION_EXPIRED'
-    });
-  }
-
   // Attach authenticated user to request
   (req as any).user = USER_ACCOUNTS[session.userId];
-  (req as any).sessionToken = token;
   next();
 }
 
@@ -161,8 +201,19 @@ function requireAuth(req: Request, res: Response, next: NextFunction) {
 // AUTH ENDPOINTS (/api/auth/*)
 // -------------------------------------------------------------
 
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    ok: false,
+    error: 'Demasiados intentos de inicio de sesión. Intenta nuevamente en 15 minutos.'
+  }
+});
+
 // POST /api/auth/login
-app.post('/api/auth/login', async (req: Request, res: Response) => {
+app.post('/api/auth/login', loginLimiter, async (req: Request, res: Response) => {
   const { userId, passcode } = req.body;
 
   if (!userId || (userId !== 'juan_david' && userId !== 'alicia')) {
@@ -196,19 +247,12 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     });
   }
 
-  // Create cryptographically secure session token signed with SESSION_SECRET if provided
-  const rawToken = crypto.randomBytes(32).toString('hex');
-  const now = Date.now();
-  const token = SESSION_SECRET
-    ? crypto.createHmac('sha256', SESSION_SECRET).update(`${validUserId}:${rawToken}:${now}`).digest('hex')
-    : rawToken;
-  const expiresAt = now + SESSION_TTL_MS;
-
-  activeSessions.set(token, {
-    userId: validUserId,
-    createdAt: now,
-    expiresAt,
-  });
+  // Sign stateless JWT session cookie with SESSION_SECRET
+  const token = jwt.sign(
+    { userId: validUserId },
+    EFFECTIVE_SESSION_SECRET,
+    { algorithm: 'HS256', expiresIn: SESSION_TTL_SECONDS }
+  );
 
   // Set HTTP-Only session cookie
   res.cookie('mp_session', token, {
@@ -216,12 +260,11 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     sameSite: 'lax',
     maxAge: SESSION_TTL_MS,
     path: '/',
-    secure: process.env.NODE_ENV === 'production',
+    secure: isProduction,
   });
 
   res.json({
     ok: true,
-    token,
     user: {
       id: account.id,
       name: account.name,
@@ -233,14 +276,13 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 
 // GET /api/auth/session
 app.get('/api/auth/session', (req: Request, res: Response) => {
-  const token = extractToken(req);
+  const token = extractSessionCookie(req);
   if (!token) {
     return res.json({ authenticated: false, user: null });
   }
 
-  const session = activeSessions.get(token);
-  if (!session || Date.now() > session.expiresAt) {
-    if (session) activeSessions.delete(token);
+  const session = verifySessionToken(token);
+  if (!session) {
     return res.json({ authenticated: false, user: null });
   }
 
@@ -257,12 +299,13 @@ app.get('/api/auth/session', (req: Request, res: Response) => {
 });
 
 // POST /api/auth/logout
-app.post('/api/auth/logout', (req: Request, res: Response) => {
-  const token = extractToken(req);
-  if (token) {
-    activeSessions.delete(token);
-  }
-  res.clearCookie('mp_session', { path: '/' });
+app.post('/api/auth/logout', (_req: Request, res: Response) => {
+  res.clearCookie('mp_session', {
+    path: '/',
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isProduction,
+  });
   res.json({ ok: true, message: 'Sesión cerrada correctamente.' });
 });
 
@@ -366,10 +409,11 @@ app.post('/api/agendamp/configure', requireAuth, async (req: Request, res: Respo
   }
 
   const cleanUrl = scriptUrl.trim();
-  if (!cleanUrl.includes('script.google.com')) {
+  const parsedUrl = validateAppsScriptUrl(cleanUrl);
+  if (!parsedUrl) {
     return res.status(400).json({
       ok: false,
-      error: 'La URL debe corresponder a un despliegue de Google Apps Script (script.google.com).'
+      error: 'La URL debe usar protocolo https: y pertenecer exactamente al dominio script.google.com.'
     });
   }
 
@@ -447,6 +491,14 @@ app.get('/api/agendamp/data', requireAuth, async (req: Request, res: Response) =
       ok: false,
       configured: false,
       error: 'Agenda MP aún no está configurada. Por favor vincula la URL del Web App de Apps Script en la sección de Conexión.',
+      data: null
+    });
+  }
+
+  if (!validateAppsScriptUrl(effectiveUrl)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'La URL configurada de Agenda MP es inválida (debe ser https://script.google.com/...).',
       data: null
     });
   }
@@ -558,42 +610,21 @@ app.get('/api/agendamp/drive-folder', requireAuth, async (req: Request, res: Res
     });
   }
 
-  // Implementación activa de Apps Script que contiene la acción 'listFolder'
-  const ACTIVE_DEPLOYMENT_URL = 'https://script.google.com/macros/s/AKfycbww7zEq5gfUWBm_frM9MEjq1fFHbF5IcHomdl7QoTuPDmvEBS1UTrkJyEPtJJk2YIuM_w/exec';
-  const OLD_DEPLOYMENT_FRAGMENT = 'AKfycbzENRMtBhRBOL7DSI_TBfb32gM2JIkdvFFf5GCz8cUWBBI_bAWVU3JhvjbcjihxkpYo';
-
-  const queryScriptUrl = typeof req.query.scriptUrl === 'string' ? req.query.scriptUrl.trim() : '';
-  const headerScriptUrl = typeof req.headers['x-script-url'] === 'string' ? (req.headers['x-script-url'] as string).trim() : '';
-
-  let effectiveUrl = queryScriptUrl ||
-    headerScriptUrl ||
-    (process.env.AGENDA_MP_DRIVE_SCRIPT_URL || '').trim() ||
-    (persistedConfig.driveScriptUrl || '').trim();
-
-  if (!effectiveUrl) {
-    if (config.scriptUrl && !config.scriptUrl.includes(OLD_DEPLOYMENT_FRAGMENT)) {
-      effectiveUrl = config.scriptUrl;
-    } else if (process.env.AGENDA_MP_SCRIPT_URL && !process.env.AGENDA_MP_SCRIPT_URL.includes(OLD_DEPLOYMENT_FRAGMENT)) {
-      effectiveUrl = process.env.AGENDA_MP_SCRIPT_URL;
-    } else {
-      effectiveUrl = ACTIVE_DEPLOYMENT_URL;
-    }
-  }
-
-  const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
-  const headerToken = typeof req.headers['x-agenda-token'] === 'string' ? (req.headers['x-agenda-token'] as string).trim() : '';
-
-  const effectiveToken = queryToken ||
-    headerToken ||
-    (process.env.AGENDA_MP_DRIVE_AUTH_TOKEN || '').trim() ||
-    (persistedConfig.driveAuthToken || '').trim() ||
-    config.authToken ||
-    (process.env.AGENDA_MP_AUTH_TOKEN || '').trim();
+  const effectiveUrl = (config.scriptUrl || (process.env.AGENDA_MP_SCRIPT_URL || '').trim()).trim();
+  const effectiveToken = (config.authToken || (process.env.AGENDA_MP_AUTH_TOKEN || '').trim()).trim();
 
   if (!effectiveUrl) {
     return res.status(412).json({
       ok: false,
       error: 'Agenda MP aún no está configurada en el servidor. Configura la URL del Web App de Google Apps Script en la sección de Conexión.',
+      data: null
+    });
+  }
+
+  if (!validateAppsScriptUrl(effectiveUrl)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'La URL configurada de Agenda MP no es válida (debe ser https://script.google.com/...).',
       data: null
     });
   }
@@ -733,8 +764,6 @@ app.get('/api/agendamp/drive-folder', requireAuth, async (req: Request, res: Res
 // 3. FRONTEND SERVING
 // -------------------------------------------------------------
 async function setupServer() {
-  const isProduction = process.env.NODE_ENV === 'production';
-
   // API 404 Fallback: Ensure no /api request ever falls through to Vite middlewares or index.html
   app.all('/api/*', (req: Request, res: Response) => {
     res.status(404).json({ ok: false, error: `Ruta API no encontrada: ${req.method} ${req.path}` });
@@ -749,8 +778,20 @@ async function setupServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req: Request, res: Response) => {
+    app.use('/assets', express.static(path.join(distPath, 'assets'), {
+      maxAge: '1y',
+      immutable: true,
+    }));
+    app.use(express.static(distPath, {
+      setHeaders: (res, filePath) => {
+        const base = path.basename(filePath);
+        if (base === 'index.html' || base === 'sw.js' || base === 'registerSW.js') {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    }));
+    app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

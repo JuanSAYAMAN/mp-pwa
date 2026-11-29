@@ -372,45 +372,17 @@ export function getOfflineCache(): OfflineCachePayload | null {
  */
 export const AgendaMpService = {
   /**
-   * Get currently stored session token
+   * Authenticate user with server-side passcode (cookie-based JWT session)
    */
-  getSessionToken(): string | null {
-    return localStorage.getItem('mp_session_token');
-  },
-
-  /**
-   * Set session token in storage
-   */
-  setSessionToken(token: string | null): void {
-    if (token) {
-      localStorage.setItem('mp_session_token', token);
-    } else {
-      localStorage.removeItem('mp_session_token');
-    }
-  },
-
-  /**
-   * Generate authorization headers for API calls
-   */
-  getAuthHeaders(): Record<string, string> {
-    const token = this.getSessionToken();
-    return token ? { 'Authorization': `Bearer ${token}` } : {};
-  },
-
-  /**
-   * Authenticate user with server-side passcode
-   */
-  async login(userId: 'juan_david' | 'alicia', passcode: string): Promise<{ ok: boolean; user?: any; token?: string; error?: string; isDefaultKey?: boolean }> {
+  async login(userId: 'juan_david' | 'alicia', passcode: string): Promise<{ ok: boolean; user?: any; error?: string; isDefaultKey?: boolean }> {
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId, passcode }),
       });
       const data = await res.json();
-      if (res.ok && data.ok && data.token) {
-        this.setSessionToken(data.token);
-      }
       return data;
     } catch (err: any) {
       return { ok: false, error: err.message || 'Error de conexión con el servidor.' };
@@ -422,16 +394,13 @@ export const AgendaMpService = {
    */
   async checkSession(): Promise<{ authenticated: boolean; user: any | null; isDefaultKey?: boolean }> {
     try {
-      const headers = this.getAuthHeaders();
-      const res = await fetch('/api/auth/session', { headers });
+      const res = await fetch('/api/auth/session', {
+        credentials: 'include',
+      });
       if (!res.ok) {
         return { authenticated: false, user: null };
       }
-      const data = await res.json();
-      if (!data.authenticated) {
-        this.setSessionToken(null);
-      }
-      return data;
+      return await res.json();
     } catch {
       return { authenticated: false, user: null };
     }
@@ -441,20 +410,19 @@ export const AgendaMpService = {
    * Logout from server
    */
   async logout(): Promise<void> {
-    try {
-      const headers = this.getAuthHeaders();
-      await fetch('/api/auth/logout', { method: 'POST', headers });
-    } finally {
-      this.setSessionToken(null);
-    }
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+    });
   },
 
   /**
    * Check connection status with proxy (Protected by server-side auth)
    */
   async getStatus(): Promise<ServerStatusResponse> {
-    const headers = this.getAuthHeaders();
-    const res = await fetch('/api/agendamp/status', { headers });
+    const res = await fetch('/api/agendamp/status', {
+      credentials: 'include',
+    });
     if (!res.ok) {
       const errJson = await res.json().catch(() => ({}));
       throw new Error(errJson.error || `Error en el servidor local: ${res.status}`);
@@ -466,8 +434,9 @@ export const AgendaMpService = {
    * Fetch live data from Agenda MP via proxy (view=agenda and view=config)
    */
   async fetchLiveAgenda(forceRefresh = false): Promise<{ ok: boolean; data: AgendaDataResponse | null; lastSync: string | null; stale?: boolean; warning?: string }> {
-    const headers = this.getAuthHeaders();
-    const res = await fetch(`/api/agendamp/data${forceRefresh ? '?force=true' : ''}`, { headers });
+    const res = await fetch(`/api/agendamp/data${forceRefresh ? '?force=true' : ''}`, {
+      credentials: 'include',
+    });
     const json = await res.json();
     if (!res.ok || !json.ok) {
       return {
@@ -491,11 +460,12 @@ export const AgendaMpService = {
    * Fetch event detail (view=evento) (Protected by server-side auth)
    */
   async fetchEventoDetalle(id: string, eventoName?: string): Promise<any> {
-    const headers = this.getAuthHeaders();
     const params = new URLSearchParams();
     if (id) params.set('id', id);
     if (eventoName) params.set('evento', eventoName);
-    const res = await fetch(`/api/agendamp/evento?${params.toString()}`, { headers });
+    const res = await fetch(`/api/agendamp/evento?${params.toString()}`, {
+      credentials: 'include',
+    });
     return res.json();
   },
 
@@ -503,8 +473,9 @@ export const AgendaMpService = {
    * Fetch team list (view=team) (Protected by server-side auth)
    */
   async fetchTeam(): Promise<any> {
-    const headers = this.getAuthHeaders();
-    const res = await fetch('/api/agendamp/team', { headers });
+    const res = await fetch('/api/agendamp/team', {
+      credentials: 'include',
+    });
     return res.json();
   },
 
@@ -513,9 +484,8 @@ export const AgendaMpService = {
    */
   async fetchDriveFolder(folderId: string): Promise<{ ok: boolean; data?: DriveFolderResponse; error?: string }> {
     try {
-      const headers = this.getAuthHeaders();
       const res = await fetch(`/api/agendamp/drive-folder?folderId=${encodeURIComponent(folderId)}`, {
-        headers,
+        credentials: 'include',
         cache: 'no-store',
       });
 
@@ -549,13 +519,12 @@ export const AgendaMpService = {
    * Configure script URL and token safely (Protected by server-side auth)
    */
   async configure(scriptUrl: string, authToken: string): Promise<{ ok: boolean; message?: string; error?: string }> {
-    const headers = {
-      'Content-Type': 'application/json',
-      ...this.getAuthHeaders(),
-    };
     const res = await fetch('/api/agendamp/configure', {
       method: 'POST',
-      headers,
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify({ scriptUrl, authToken })
     });
     return res.json();
@@ -565,8 +534,10 @@ export const AgendaMpService = {
    * Disconnect connection (Protected by server-side auth)
    */
   async disconnect(): Promise<void> {
-    const headers = this.getAuthHeaders();
-    await fetch('/api/agendamp/disconnect', { method: 'POST', headers });
+    await fetch('/api/agendamp/disconnect', {
+      method: 'POST',
+      credentials: 'include',
+    });
   }
 };
 

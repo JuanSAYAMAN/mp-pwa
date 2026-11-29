@@ -101,8 +101,8 @@ export default function App() {
       // 2. If not authenticated, verify server session
       const session = await AgendaMpService.checkSession();
       if (!session.authenticated || !session.user) {
-        // If offline and we had a session token stored, load saved offline data
-        if (!isCurrentlyOnline && AgendaMpService.getSessionToken()) {
+        // If offline and we had a prior session user stored, load saved offline data
+        if (!isCurrentlyOnline && localStorage.getItem('mp_user_id')) {
           const cached = getOfflineCache();
           if (cached && cached.eventos.length > 0) {
             setEventos(cached.eventos);
@@ -193,8 +193,8 @@ export default function App() {
         setIsAuthenticated(true);
         setCurrentUser(session.user);
         await loadData();
-      } else if (!isCurrentlyOnline && AgendaMpService.getSessionToken()) {
-        // Device is offline but session token was present: consult saved offline data
+      } else if (!isCurrentlyOnline && localStorage.getItem('mp_user_id')) {
+        // Device is offline but user was previously authenticated: consult saved offline data
         const cached = getOfflineCache();
         if (cached && cached.eventos.length > 0) {
           setIsAuthenticated(true);
